@@ -812,7 +812,10 @@ server wrapper, strict mode, optional local-transaction mode (journal row and a 
   `raa-journal-tck` cases, run on PostgreSQL (also with the database clock an hour ahead and behind) and in memory.
   Eight hand-run mutations each fail at least one test: no same-run handling, no deferral, marking before the lookup,
   the PostgreSQL deferral a no-op, without the state check, to `now` instead of the window end, the in-memory deferral
-  ignoring the window, and `ObservedJournal` not passing it on.
+  ignoring the window, and `ObservedJournal` not passing it on. On CI (2026-12-16): every push runs the scaled cases
+  (run 49756936901, all five jobs green on JDK 17/21/25 and PostgreSQL 14/18), and the nightly job "recovery timing"
+  ran the cases with the defaults green on commit 4a32e19 (run 49758053121). That run kept no measured times (they
+  went to the step summary only); the job now also prints them to its log.
 * Verified on CI from 2026-11-28 to 2026-12-15: Q7. The nightly job "newest LangChain4j" (Revision 25) ran 18 times:
   17 green, on 1.24.1 and, from its release, on 1.25.0 (run 49654874031, with the notice that 1.25.0 is newer than
   the catalog's 1.24.1); one failed before the tests, when Maven Central answered `maven-metadata.xml` with HTTP 429

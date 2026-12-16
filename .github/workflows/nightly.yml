@@ -92,7 +92,7 @@ jobs:
           skipped=$(echo "$suite" | grep -o ' skipped="[0-9]*"' | grep -o '[0-9]\+')
           [ "$ran" = "4" ] && [ "$skipped" = "0" ] \
             || { echo "expected 4 tests, none skipped; the report has ${ran:-none}, ${skipped:-?} skipped"; exit 1; }
-          grep -o 'Q4 lease[^&<]*' "$report" >> "$GITHUB_STEP_SUMMARY" || true
+          grep -o 'Q4 lease[^&<]*' "$report" | tee -a "$GITHUB_STEP_SUMMARY" || true # the measured times, also in the log
       - name: Upload the test report
         if: failure()
         uses: actions/upload-artifact@v7
