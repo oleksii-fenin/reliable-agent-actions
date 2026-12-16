@@ -246,6 +246,9 @@ public interface ActionJournal {
     boolean markUnknownIfLeaseExpired(KeyAttempt attempt, String reason);
     //   WHERE created_at = ? AND attempt = ? AND state = 'EXECUTING' AND lease_until < clock_timestamp();
     //   sets resolve_after = clock_timestamp()
+    default boolean deferToLookupWindow(KeyAttempt attempt);   // since 0.1.1 (ADR-0010); default: false, no change
+    //   WHERE created_at, attempt match AND state = 'UNKNOWN';
+    //   sets resolve_after = greatest(clock_timestamp(), started_at + max_effect_duration), nothing else
     int renewLeases(String owner, Collection<KeyAttempt> inFlight, Duration lease);      // per (key, attempt)
     List<ActionRecord> takeReconcileBatch(Duration hold, int limit);                      // short tx, SKIP LOCKED
     boolean resolve(KeyAttempt attempt, Resolution resolution);  // WHERE created_at, attempt match AND state = <source>
@@ -367,9 +370,12 @@ not repeat" (author, 2026-11-22); for such a conflict it ends "…; it was not p
    needs nothing from the reconciler), each with `coalesce(resolve_after, '-infinity') <= clock_timestamp()`
    (every transition into `UNKNOWN`/`FAILED` also sets `resolve_after = clock_timestamp()`); sets
    `resolve_after = clock_timestamp() + hold` (a reconciler lease); commits. No lock is held during lookups.
-2. Per row, outside any transaction: expired `EXECUTING` → `markUnknownIfLeaseExpired`; `UNKNOWN` with lookup and
-   `maxEffectDuration` passed → lookup → CAS `resolve` (`SUCCEEDED` / `FAILED` / backoff
-   `resolve_after = clock_timestamp() + min(2^n × 15 s, 10 min)`; `ESCALATED` after 8 `Unreachable`).
+2. Per row, outside any transaction: expired `EXECUTING` → the step for it as `UNKNOWN` is decided first, lookup
+   included, while the take still reserves the row; then `markUnknownIfLeaseExpired` and the step, in the same run
+   (ADR-0010); `UNKNOWN` with lookup and `maxEffectDuration` passed → lookup → CAS `resolve`
+   (`SUCCEEDED` / `FAILED` / backoff `resolve_after = clock_timestamp() + min(2^n × 15 s, 10 min)`; `ESCALATED` after
+   8 `Unreachable`); `UNKNOWN` with lookup before its window → `deferToLookupWindow`, so the first run after the window
+   opens takes it, not the first run after the hold (ADR-0010).
 3. Past deadline: `UNKNOWN` → one lookup if declared (Found → `SUCCEEDED`, NotFound → `FAILED(LOOKUP)` →
    `ABANDONED`), otherwise or on `Unreachable` → `ESCALATED`; `FAILED` → `ABANDONED`.
 4. Never executes an effect (ADR-0001). Consequence: an `IDEMPOTENT_DOWNSTREAM` action left `UNKNOWN` without a later
@@ -523,6 +529,7 @@ otherwise the guarantee is reduced to "per failover epoch".
 | OTel | `InMemorySpanExporter` / `InMemoryMetricReader`: one span per action with key hash, policy, attempt, outcome | R8 |
 | Clock | the journal database's clock 1 h ahead of the JVM clock and 1 h behind it (`DatabaseClockSkewTest`: in a test database `clock_timestamp()` is a function that adds the shift, ahead of `pg_catalog` in its `search_path`); lease, renewal, deadline, lookup window, backoff and reconciler decisions unchanged, journal TCK passes | DB-time rule |
 | Wiring | tool without policy, `IMMEDIATE` tool, `maxEffectDuration ≥ deadline`, deadline > dedup window → rejected at build time | R5 |
+| Recovery timing (Q4) | a child with a `RECONCILABLE` action is killed (SIGKILL) after its effect, right after a lease renewal; a reconciler runs every sweep interval in the parent (`RecoveryTimingTest`). Database time of the kill, lease end, detection and resolution; asserted: detected ≤ lease end + sweep, resolved ≤ max(lease end, window opening) + sweep, in the same run when the window was open, and within the Q4 measure. Every build: lease 2 s, sweep 1 s, `maxEffectDuration` 0.5 s and 6 s; nightly: lease 30 s, sweep 15 s, 3 s and 60 s | Q4, ADR-0010 |
 | Overhead (Q3, Q5) | timed loop of 10 000 actions against local PostgreSQL, sequential and on 8 threads (`OverheadBenchmarkTest`, off unless `-PoverheadActions`); p50/p99 and throughput in README, not a gate | Q3, Q5 |
 
 ### 9.1 Expected outcomes of the kill matrix
@@ -794,7 +801,19 @@ server wrapper, strict mode, optional local-transaction mode (journal row and a 
   default, JDK-proxy and class-based-proxy tools (`ToolBeanScannerTest`; 6 cases skipped on 1.14.0 by design). Seven
   hand-run mutations of the scan (no superclasses, no interface defaults, no supertype lookup, no argument-exception
   wrapping, no exception propagation, no override deduplication, no class check) each fail at least one test.
-* Not yet verified: Q4 (recovery timing). Q7: the nightly job on the newest LangChain4j release was added on
+* Verified on 2026-11-28, locally (one run each; the test asserts the bounds, these are the measured values): Q4
+  (ADR-0010). `RecoveryTimingTest` kills a child during a `RECONCILABLE` effect; with lease 2 s and sweep 1 s it was
+  detected 2.3 s and 2.6 s after the kill and resolved 2.3 s (window open at the detection, same run) and 5.6 s
+  (window opened 5 s after the kill) after it. With the defaults (lease 30 s, sweep 15 s, `-PrecoveryTimingDefaults`):
+  `maxEffectDuration` 3 s detected 44.4 s and resolved 44.4 s after the kill (Q4: ≤ 45 s and ≤ 48 s + lookup); 60 s
+  detected 44.6 s and resolved 59.6 s after it, one sweep after the window opened (Q4: ≤ 105 s + lookup; before
+  ADR-0010 up to 180 s). Core: `ReconcilerTest` (same-run resolution, release to the window, a journal without
+  `deferToLookupWindow`, a second reconciler during the lookup of a freshly expired attempt); storage: three
+  `raa-journal-tck` cases, run on PostgreSQL (also with the database clock an hour ahead and behind) and in memory.
+  Eight hand-run mutations each fail at least one test: no same-run handling, no deferral, marking before the lookup,
+  the PostgreSQL deferral a no-op, without the state check, to `now` instead of the window end, the in-memory deferral
+  ignoring the window, and `ObservedJournal` not passing it on.
+* Not yet verified: Q7. The nightly job on the newest LangChain4j release was added on
   2026-11-27 (Revision 25) and has not run on CI yet; locally its steps found 1.24.1 and the tests passed on it.
 * Verified on 2026-11-23 (after stage D), locally: lease and deadline decisions use database time, not the JVM clock
   (`DatabaseClockSkewTest`, `raa-postgres`; ADR-0008).
@@ -1152,3 +1171,16 @@ Revision 25 (2026-11-27, Q7): `langchain4j-latest` moves from 1.23.0 to 1.24.1, 
 that reads `maven-metadata.xml` of `dev.langchain4j:langchain4j`, takes the highest x.y.z release, and runs the
 adapter and example tests on it with `-Plangchain4jVersion` (`LangChain4jContractTest` checks the jar that ran); it
 writes a notice when that release is newer than the catalog. Q7 counts as verified after its first green run on CI.
+
+Revision 26 (2026-11-28, Q4, ADR-0010, author: "Исправить (ADR)"): the Q4 probe showed resolution up to 60 s for a
+short `maxEffectDuration` and up to 180 s for one of a minute or more, against the measure 45 s + `maxEffectDuration`
++ lookup. The reconciler now handles an attempt whose lease expired in the same run (the step, lookup included,
+decided before the mark, so the take's hold covers the lookup; an independent review found that marking first freed
+the row for a concurrent lookup), and releases an `UNKNOWN` row
+taken before its lookup window to the window's end with the new `ActionJournal.deferToLookupWindow` (a default
+method: a journal written for 0.1.0 keeps the old hold). Bound: detected ≤ lease + sweep, resolved ≤ max(lease, time
+left of the window) + sweep + lookup. Tests updated to the new behaviour: `PostgresReconcilerTest` (one run resolves
+the dead attempt), `DatabaseClockSkewTest` (no take inside the window; the release is in database time),
+`OpenTelemetryActionTelemetryTest` (one run counts the mark and the at-most-once escalation) and two `ReconcilerTest`
+cases that ran the reconciler twice. New: `RecoveryTimingTest` (every build scaled down, nightly job
+"recovery timing" with the defaults, `-PrecoveryTimingDefaults`).

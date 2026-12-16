@@ -78,6 +78,24 @@ public interface ActionJournal extends ActionAdmin {
     boolean markUnknownIfLeaseExpired(KeyAttempt attempt, String reason);
 
     /**
+     * Ends the reconciler's hold of an {@code UNKNOWN} attempt whose lookup window has not opened yet (ADR-0010):
+     * {@code UPDATE … SET resolve_after = greatest(clock_timestamp(), started_at + max_effect_duration)
+     * WHERE key_hash = ? AND created_at = ? AND attempt = ? AND state = 'UNKNOWN'}. Nothing else changes, not even
+     * {@code updated_at}, so {@link #takeReconcileBatch} takes the row again as soon as the window opens instead of
+     * after the hold.
+     *
+     * <p>The default implementation changes nothing and returns {@code false}; the row then stays reserved until its
+     * hold ends, as with journals written for 0.1.0. {@code raa-journal-tck} requires an implementation.
+     *
+     * @param attempt the attempt
+     * @return whether the row changed
+     * @since 0.1.1
+     */
+    default boolean deferToLookupWindow(KeyAttempt attempt) {
+        return false;
+    }
+
+    /**
      * Renews the leases of in-flight attempts of one process in one statement: sets
      * {@code lease_until = clock_timestamp() + lease} for each {@link KeyAttempt} (key hash, row creation time and
      * attempt) that is still {@code EXECUTING}, owned by {@code owner} and within

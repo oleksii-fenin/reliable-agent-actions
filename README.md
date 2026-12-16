@@ -57,6 +57,7 @@ call**, one that **pauses** it past its lease, and negative controls proving the
 | A succeeded action is never re-executed; the recorded result on repeat; a conflict on changed material arguments | [`ActionRunnerTest`](raa-core/src/test/java/io/github/oleksiifenin/raa/core/ActionRunnerTest.java), [`DecisionTableTest`](raa-core/src/test/java/io/github/oleksiifenin/raa/core/DecisionTableTest.java), [`KillMatrixTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/KillMatrixTest.java), [`LangChain4jContractTest`](raa-langchain4j/src/test/java/io/github/oleksiifenin/raa/langchain4j/LangChain4jContractTest.java) |
 | An unknown outcome is never retried silently | [`DecisionTableTest`](raa-core/src/test/java/io/github/oleksiifenin/raa/core/DecisionTableTest.java), [`ReconcilerTest`](raa-core/src/test/java/io/github/oleksiifenin/raa/core/ReconcilerTest.java), [`PostgresReconcilerTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/PostgresReconcilerTest.java), [`KillMatrixTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/KillMatrixTest.java), [`RandomizedKillTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/RandomizedKillTest.java), [`LangChain4jKillMatrixTest`](examples/langchain4j-refund/src/test/java/io/github/oleksiifenin/raa/examples/refund/LangChain4jKillMatrixTest.java) |
 | Deadline and maximum effect duration; escalation instead of "not done" | [`DecisionTableTest`](raa-core/src/test/java/io/github/oleksiifenin/raa/core/DecisionTableTest.java), [`ReconcilerTest`](raa-core/src/test/java/io/github/oleksiifenin/raa/core/ReconcilerTest.java), [`PostgresReconcilerTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/PostgresReconcilerTest.java), [`PostgresActionRunnerTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/PostgresActionRunnerTest.java) |
+| A dead attempt is detected within lease + sweep, and a `RECONCILABLE` action resolved without a new call within one sweep after the lease end or the lookup window, whichever is later | [`RecoveryTimingTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/RecoveryTimingTest.java) (a killed child, a reconciler every sweep, database time; lease 2 s and sweep 1 s in every build, the defaults 30 s and 15 s nightly; [ADR-0010](docs/adr/0010-reconciler-resolves-without-waiting-for-the-hold.md)) |
 | Lease and deadline decisions use database time | [`DatabaseClockSkewTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/DatabaseClockSkewTest.java) (the journal database's clock one hour ahead of the JVM clock and one hour behind it: lease, renewal, deadline, lookup window, lookup backoff and the reconciler decide as with the clocks in sync, and the journal TCK passes; scope and limits in DESIGN §13) |
 | Repair of LangChain4j chat memory from the journal | [`JournalChatMemoryRepairTest`](raa-langchain4j/src/test/java/io/github/oleksiifenin/raa/langchain4j/JournalChatMemoryRepairTest.java), [`LangChain4jKillMatrixTest`](examples/langchain4j-refund/src/test/java/io/github/oleksiifenin/raa/examples/refund/LangChain4jKillMatrixTest.java) (mode (b)) |
 
@@ -92,6 +93,11 @@ call**, one that **pauses** it past its lease, and negative controls proving the
 * **Verified — two processes at once.** 32 threads in each of two JVMs call one action at the same moment with the
   downstream deduplicating nothing: one effect, every other call sees the attempt in progress, later calls get the
   recorded result ([`TwoJvmConcurrencyTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/TwoJvmConcurrencyTest.java), Q2).
+* **Verified — recovery without a new call** (Q4): a child JVM is killed after its effect, right after a lease
+  renewal, and nobody calls again; the reconciler of another process detects the dead attempt one sweep after its
+  lease ended at the latest and resolves it through the lookup in the same run, or, if the lookup window was still
+  open, in the first run after it closes
+  ([`RecoveryTimingTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/RecoveryTimingTest.java)).
 * **Verified — database faults** with Toxiproxy between the journal and PostgreSQL and the pool settings below
   ([`DatabaseFaultTest`](raa-postgres/src/test/java/io/github/oleksiifenin/raa/postgres/DatabaseFaultTest.java), Q6):
   a blackholed, stopped or unreachable database and an exhausted pool give `JournalUnavailable` within 3 s, the tool
@@ -295,7 +301,8 @@ was found (searched again 2026-11-26).
   integration boundary (0002), argument parsing and hashing (0003), reconciler lookups and the action key (0004), the
   LangChain4j default memory id that is no scope (0005), the journal operation timeout as a storage setting (0006),
   the fencing token with the row's creation time (0007), the clock test that shifts the database clock (0008), the
-  own `@Tool` scan of the LangChain4j adapter (0009).
+  own `@Tool` scan of the LangChain4j adapter (0009), the reconciler that resolves without waiting for a sweep or its
+  hold (0010).
 * [`docs/OPEN-QUESTIONS.md`](docs/OPEN-QUESTIONS.md) — open and decided questions (name, publication).
 
 ## License

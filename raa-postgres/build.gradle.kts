@@ -29,8 +29,12 @@ val randomizedKill = mapOf(
 )
 // The overhead measurement (OverheadBenchmarkTest, Q3/Q5) runs only when overheadActions is set.
 val overheadActions = providers.gradleProperty("overheadActions")
+// The recovery timing with the default lease and sweep (RecoveryTimingTest, Q4, nightly) runs only when
+// recoveryTimingDefaults is set; the scaled cases run in every build.
+val recoveryTimingDefaults = providers.gradleProperty("recoveryTimingDefaults")
 tasks.withType<Test>().configureEach {
     systemProperty("raa.postgres.image", postgresImage.get())
     randomizedKill.forEach { (name, value) -> value.orNull?.let { systemProperty(name, it) } }
     overheadActions.orNull?.let { systemProperty("raa.overhead.actions", it) }
+    recoveryTimingDefaults.orNull?.let { systemProperty("raa.recoveryTiming.defaults", it) }
 }

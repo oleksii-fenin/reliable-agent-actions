@@ -88,6 +88,11 @@ final class FaultyJournal implements ActionJournal {
     }
 
     @Override
+    public boolean deferToLookupWindow(KeyAttempt attempt) {
+        return delegate.deferToLookupWindow(attempt);
+    }
+
+    @Override
     public int renewLeases(String owner, Collection<KeyAttempt> inFlight, Duration lease) {
         renewCalls.incrementAndGet();
         return delegate.renewLeases(owner, inFlight, lease);

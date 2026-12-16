@@ -1,9 +1,10 @@
 name: Nightly
 
-# docs/DESIGN.md §9: the randomized process kill (500 runs per policy), the full build matrix of ci.yml and the adapter
-# tests on the newest LangChain4j release (Q7), also when nothing was pushed, so that drift in dependencies, runners
-# or LangChain4j shows up. The pause test and the database fault tests run in every build already (ci.yml). GitHub
-# disables scheduled workflows after 60 days without repository activity.
+# docs/DESIGN.md §9: the randomized process kill (500 runs per policy), the full build matrix of ci.yml, the adapter
+# tests on the newest LangChain4j release (Q7) and the recovery timing with the default lease (Q4), also when nothing
+# was pushed, so that drift in dependencies, runners or LangChain4j shows up. The pause test and the database fault
+# tests run in every build already (ci.yml). GitHub disables scheduled workflows after 60 days without repository
+# activity.
 on:
   schedule:
     - cron: '17 2 * * *' # 02:17 UTC
@@ -63,6 +64,42 @@ jobs:
           path: |
             raa-langchain4j/build/reports/tests/test
             examples/langchain4j-refund/build/reports/tests/test
+
+  recovery-timing:
+    # Q4 (docs/DESIGN.md §2, ADR-0010) with the default lease (30 s) and a 15-second sweep; every build runs it scaled
+    # down (2 s and 1 s).
+    name: recovery timing (default lease and sweep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Recovery timing
+        run: >
+          ./gradlew :raa-postgres:test --tests '*RecoveryTimingTest' -PrecoveryTimingDefaults=true --rerun-tasks
+          -Porg.gradle.java.installations.auto-download=false
+      - name: Check that the default cases ran
+        # A disabled test is skipped, not failed: a green job without the default cases proves nothing.
+        run: |
+          report=raa-postgres/build/test-results/test/TEST-io.github.oleksiifenin.raa.postgres.RecoveryTimingTest.xml
+          suite=$(grep -o '<testsuite [^>]*' "$report")
+          ran=$(echo "$suite" | grep -o ' tests="[0-9]*"' | grep -o '[0-9]\+')
+          skipped=$(echo "$suite" | grep -o ' skipped="[0-9]*"' | grep -o '[0-9]\+')
+          [ "$ran" = "4" ] && [ "$skipped" = "0" ] \
+            || { echo "expected 4 tests, none skipped; the report has ${ran:-none}, ${skipped:-?} skipped"; exit 1; }
+          grep -o 'Q4 lease[^&<]*' "$report" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the test report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: recovery-timing
+          path: |
+            raa-postgres/build/reports/tests/test
+            raa-postgres/build/test-results/test
 
   randomized-kill:
     name: randomized kill (${{ matrix.policy }})

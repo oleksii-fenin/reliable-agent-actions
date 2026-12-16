@@ -165,8 +165,9 @@ class OpenTelemetryActionTelemetryTest {
         });
 
         assertThat(counts("raa.lease.expired", TOOL_NAME)).containsExactlyEntriesOf(Map.of("refund", 1L));
+        // One run marks the attempt and, at most once without a lookup, escalates it (ADR-0010).
         assertThat(counts("raa.reconciler.resolutions", AttributeKey.stringKey("raa.result")))
-                .containsExactlyEntriesOf(Map.of("marked_unknown", 1L));
+                .containsExactlyInAnyOrderEntriesOf(Map.of("marked_unknown", 1L, "escalated", 1L));
     }
 
     @Test

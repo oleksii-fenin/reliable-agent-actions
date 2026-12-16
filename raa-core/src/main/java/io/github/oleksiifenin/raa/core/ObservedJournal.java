@@ -59,6 +59,11 @@ final class ObservedJournal implements ActionJournal {
     }
 
     @Override
+    public boolean deferToLookupWindow(KeyAttempt attempt) {
+        return timed("deferToLookupWindow", () -> delegate.deferToLookupWindow(attempt));
+    }
+
+    @Override
     public int renewLeases(String owner, Collection<KeyAttempt> inFlight, Duration lease) {
         return timed("renewLeases", () -> delegate.renewLeases(owner, inFlight, lease));
     }

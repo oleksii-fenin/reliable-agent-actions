@@ -65,16 +65,14 @@ class PostgresReconcilerTest {
         int takenWhileLeaseLive = actions.reconciler().runOnce();
         moveAttemptStartIntoThePast(crashed, MAX_EFFECT.plusSeconds(1)); // lease expired, lookup window open
 
-        int takenExpired = actions.reconciler().runOnce();
-        ActionState afterExpiry = row().state();
-        int takenUnknown = actions.reconciler().runOnce();
+        int takenExpired = actions.reconciler().runOnce(); // marked UNKNOWN and looked up in the same run (ADR-0010)
+        int takenAfterwards = actions.reconciler().runOnce();
 
         assertThat(crashed.state()).isEqualTo(ActionState.EXECUTING);
         assertThat(crashed.keyText()).isEqualTo(ORDER_42.toText());
         assertThat(takenWhileLeaseLive).isZero();
         assertThat(takenExpired).isEqualTo(1);
-        assertThat(afterExpiry).isEqualTo(ActionState.UNKNOWN);
-        assertThat(takenUnknown).isEqualTo(1);
+        assertThat(takenAfterwards).isZero();
         assertThat(lookedUpKeys).containsExactly(ORDER_42);
         ActionRecord resolved = row();
         assertThat(resolved.state()).isEqualTo(ActionState.SUCCEEDED);

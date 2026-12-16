@@ -383,6 +383,23 @@ public final class PostgresActionJournal implements ActionJournal {
     }
 
     @Override
+    public boolean deferToLookupWindow(KeyAttempt attempt) {
+        Objects.requireNonNull(attempt, "attempt");
+        // Lock first, as in markUnknownIfLeaseExpired: the time is read after any lock wait.
+        String sql = "update raa_action set resolve_after = greatest(t.now, started_at + max_effect_duration) from "
+                + NOW + " where key_hash = ? and created_at = ? and attempt = ? and state = 'UNKNOWN'";
+        return inTransaction("deferToLookupWindow", tx -> {
+            lockRow(tx, attempt.keyHash());
+            try (PreparedStatement statement = tx.prepare(sql)) {
+                statement.setBytes(1, attempt.keyHash());
+                statement.setObject(2, timestamp(attempt.createdAt()));
+                statement.setInt(3, attempt.attempt());
+                return statement.executeUpdate() == 1;
+            }
+        });
+    }
+
+    @Override
     public int renewLeases(String owner, Collection<KeyAttempt> inFlight, Duration lease) {
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(inFlight, "inFlight");

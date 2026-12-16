@@ -243,8 +243,8 @@ class DatabaseClockSkewTest {
 
     /**
      * The reconciler (docs/DESIGN.md §6 Reconciler): it leaves a live attempt alone, marks it unknown once the lease
-     * has expired, does not look it up before the lookup window opens, and then resolves it through its lookup. Its
-     * time is the database time of the take.
+     * has expired, does not look it up before the lookup window opens but releases it to the window's end in database
+     * time (ADR-0010), and then resolves it through its lookup. Its time is the database time of the take.
      */
     @ParameterizedTest
     @MethodSource("clockShifts")
@@ -256,18 +256,20 @@ class DatabaseClockSkewTest {
         int takenWhileLeaseLive = actions.reconciler().runOnce();
         database.update("update raa_action set lease_until = clock_timestamp() - interval '1 millisecond'");
         int takenExpired = actions.reconciler().runOnce();
-        ActionState afterExpiry = database.row().state();
+        ActionRecord afterExpiry = database.row();
         int takenInsideTheWindow = actions.reconciler().runOnce();
         int lookupsInsideTheWindow = lookups.get();
-        // The window opens, and the reconciler's hold on the row ends.
+        // The window opens: started_at moves back, and resolve_after with it (it pointed at the old end of the window).
         database.update("update raa_action set started_at = started_at - " + (MAX_EFFECT.toMillis() + 1000)
                 + " * interval '1 millisecond', resolve_after = clock_timestamp() - interval '1 millisecond'");
         int takenAfterTheWindow = actions.reconciler().runOnce();
 
         assertThat(takenWhileLeaseLive).isZero();
         assertThat(takenExpired).isEqualTo(1);
-        assertThat(afterExpiry).isEqualTo(ActionState.UNKNOWN);
-        assertThat(takenInsideTheWindow).isEqualTo(1);
+        assertThat(afterExpiry.state()).isEqualTo(ActionState.UNKNOWN);
+        assertThat(afterExpiry.resolveAfter()).as("released to the end of the window")
+                .isEqualTo(afterExpiry.startedAt().plus(MAX_EFFECT));
+        assertThat(takenInsideTheWindow).isZero();
         assertThat(lookupsInsideTheWindow).isZero();
         assertThat(takenAfterTheWindow).isEqualTo(1);
         assertThat(database.row().state()).isEqualTo(ActionState.SUCCEEDED);

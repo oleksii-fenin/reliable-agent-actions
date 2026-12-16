@@ -15,9 +15,11 @@ import java.util.Objects;
 
 /**
  * Resolves actions nobody is waiting for (docs/DESIGN.md §6, Reconciler): moves attempts whose lease expired to
- * {@code UNKNOWN}, resolves {@code UNKNOWN} rows through the tool's {@link OutcomeLookup}, and escalates or abandons rows
- * at their deadline. Never executes an effect (ADR-0001). Safe to run on many processes at once: each batch is taken
- * with {@code SKIP LOCKED} and reserved for {@link #DEFAULT_HOLD}, and every change is a compare-and-set on the attempt.
+ * {@code UNKNOWN} and goes on with them in the same run, resolves {@code UNKNOWN} rows through the tool's
+ * {@link OutcomeLookup} once their lookup window opened (a row taken before is released to the window's end, ADR-0010),
+ * and escalates or abandons rows at their deadline. Never executes an effect (ADR-0001). Safe to run on many processes
+ * at once: each batch is taken with {@code SKIP LOCKED} and reserved for {@link #DEFAULT_HOLD}, and every change is a
+ * compare-and-set on the attempt.
  *
  * <p>Time comes from the database only: rows taken by {@link ActionJournal#takeReconcileBatch} carry
  * {@code resolve_after = clock_timestamp() + hold}, so {@code resolve_after - hold} is the database time of the take.
@@ -121,15 +123,10 @@ public final class Reconciler {
         boolean deadlinePassed = !now.isBefore(row.deadlineAt());
         switch (row.state()) {
             case EXECUTING:
-                // The next batch takes the row as UNKNOWN: markUnknownIfLeaseExpired sets resolve_after = now.
-                if (journal.markUnknownIfLeaseExpired(KeyAttempt.of(row),
-                        "the lease expired; the process running the attempt is presumed dead")) {
-                    telemetry.signal(ActionSignal.LEASE_EXPIRED, row.toolName());
-                    telemetry.reconcilerResolution(ReconcilerResult.MARKED_UNKNOWN, row.toolName());
-                }
+                expired(row, journaled, now, deadlinePassed);
                 return;
             case UNKNOWN:
-                unknown(row, journaled, now, deadlinePassed);
+                apply(row, unknownStep(row, journaled, now, deadlinePassed));
                 return;
             case FAILED:
                 if (deadlinePassed) {
@@ -141,27 +138,71 @@ public final class Reconciler {
         }
     }
 
-    private void unknown(ActionRecord row, JournaledPolicy<?> policy, Instant now, boolean deadlinePassed) {
+    /**
+     * An attempt whose lease expired, handled in this run (ADR-0010). The step, lookup included, is decided first,
+     * while the row is still {@code EXECUTING} and reserved by this run's take, so no other reconciler looks it up at
+     * the same time; then the row is marked {@code UNKNOWN} and the step applied. A lookup runs only once the lookup
+     * window opened, and from then on the lease renewer no longer renews the lease, so the mark cannot be overtaken
+     * by a renewal. The claim reset {@code lookup_failures} for the attempt, so the taken row has the values of the
+     * {@code UNKNOWN} row.
+     */
+    private void expired(ActionRecord row, JournaledPolicy<?> policy, Instant now, boolean deadlinePassed) {
+        Step step = unknownStep(row, policy, now, deadlinePassed);
+        if (step == Step.INTERRUPTED) {
+            return; // runOnce stops; the row is taken again after the hold and marked then
+        }
+        if (journal.markUnknownIfLeaseExpired(KeyAttempt.of(row),
+                "the lease expired; the process running the attempt is presumed dead")) {
+            telemetry.signal(ActionSignal.LEASE_EXPIRED, row.toolName());
+            telemetry.reconcilerResolution(ReconcilerResult.MARKED_UNKNOWN, row.toolName());
+            apply(row, step);
+        }
+    }
+
+    /** What to do with an {@code UNKNOWN} row (or one about to be marked so); runs the lookup, writes nothing. */
+    private Step unknownStep(ActionRecord row, JournaledPolicy<?> policy, Instant now, boolean deadlinePassed) {
         ActionKey key = policy.lookup().isPresent() ? keyOf(row) : null;
         if (key == null) {
             // Rows 10/11 without a usable lookup: at-most-once is never retried, others wait for a call or the deadline.
             if (policy instanceof AtMostOnce && policy.lookup().isEmpty() || deadlinePassed) {
-                resolve(row, new Resolution.Escalate(policy.lookup().isPresent()
+                return Step.resolve(new Resolution.Escalate(policy.lookup().isPresent()
                         ? "the outcome could not be looked up (no key text stored) before the deadline"
                         : "the outcome is unknown and the tool has no outcome lookup"));
             }
-            return;
+            return Step.NONE;
         }
         boolean windowOpen = now.isAfter(row.startedAt().plus(row.maxEffectDuration()));
         if (!windowOpen) {
-            return; // the attempt may still land; taken again after the hold
+            return Step.DEFER; // the attempt may still land
         }
         LookupResult result = timedLookup.lookUp(policy.lookup().orElseThrow(), key,
                 key.idempotencyKey(row.materialArgsHash()), policy.lookupTimeout());
         if (result == null) {
-            return; // interrupted; runOnce stops and the row is taken again after the hold
+            return Step.INTERRUPTED;
         }
-        resolve(row, resolution(row, policy, result, deadlinePassed));
+        return Step.resolve(resolution(row, policy, result, deadlinePassed));
+    }
+
+    private void apply(ActionRecord row, Step step) {
+        if (step.resolution() != null) {
+            resolve(row, step.resolution());
+        } else if (step == Step.DEFER) {
+            // Taken again when the window opens, not after the hold (ADR-0010); a journal without deferToLookupWindow
+            // keeps the row for the hold.
+            journal.deferToLookupWindow(KeyAttempt.of(row));
+        }
+        // NONE: wait for a call or the deadline; INTERRUPTED: runOnce stops, the row is taken again after the hold
+    }
+
+    /** The outcome of {@link #unknownStep}: a resolution to write, or one of the constants. */
+    private record Step(Resolution resolution, String name) {
+        static final Step NONE = new Step(null, "none");
+        static final Step DEFER = new Step(null, "defer");
+        static final Step INTERRUPTED = new Step(null, "interrupted");
+
+        static Step resolve(Resolution resolution) {
+            return new Step(Objects.requireNonNull(resolution, "resolution"), "resolve");
+        }
     }
 
     /** Writes a resolution and reports it if it landed. */

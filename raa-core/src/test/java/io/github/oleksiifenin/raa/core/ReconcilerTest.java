@@ -8,12 +8,19 @@ import io.github.oleksiifenin.raa.storage.ActionState;
 import io.github.oleksiifenin.raa.storage.FailureBasis;
 import io.github.oleksiifenin.raa.testkit.InMemoryActionJournal;
 import java.io.IOException;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -77,6 +84,114 @@ class ReconcilerTest {
                         replayed -> assertThat(replayed.resultText()).isEqualTo("refund r-1"));
     }
 
+    // ---- recovery timing (Q4, ADR-0010)
+
+    @Test
+    void deadAttempt_whoseLookupWindowIsOpen_isResolvedByTheRunThatFindsItsLeaseExpired() {
+        ReliableActions actions = actions(ActionPolicy.reconcilable(answering(new LookupResult.Found("refund r-1"))),
+                true);
+        crash(actions);
+        clock.advance(MAX_EFFECT.plusMillis(1)); // lease (10 s) expired and window (60 s) open
+
+        int taken = actions.reconciler().runOnce();
+
+        assertThat(taken).isEqualTo(1);
+        assertThat(lookups).hasValue(1);
+        assertThat(row().state()).isEqualTo(ActionState.SUCCEEDED);
+        assertThat(row().resultText()).isEqualTo("refund r-1");
+    }
+
+    @Test
+    void deadAttempt_staysReservedWhileItsLookupRuns_soASecondReconcilerDoesNotLookItUpToo() throws Exception {
+        CountDownLatch lookupStarted = new CountDownLatch(1);
+        CountDownLatch finishLookup = new CountDownLatch(1);
+        AtomicInteger lookupsOfAll = new AtomicInteger();
+        OutcomeLookup blocking = (key, idempotencyKey) -> {
+            lookupsOfAll.incrementAndGet();
+            lookupStarted.countDown();
+            try {
+                assertThat(finishLookup.await(10, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new LookupResult.Unreachable("503");
+        };
+        ReliableActions first = actions(ActionPolicy.reconcilable(blocking), true);
+        ReliableActions second = actions(ActionPolicy.reconcilable(blocking), true);
+        crash(first);
+        clock.advance(MAX_EFFECT.plusMillis(1)); // lease expired and window open
+        ExecutorService runs = Executors.newSingleThreadExecutor();
+        try {
+            Future<Integer> firstRun = runs.submit(() -> first.reconciler().runOnce());
+            assertThat(lookupStarted.await(10, TimeUnit.SECONDS)).isTrue();
+
+            int takenBySecond = second.reconciler().runOnce(); // while the first run's lookup is in progress
+            finishLookup.countDown();
+
+            assertThat(firstRun.get(10, TimeUnit.SECONDS)).isEqualTo(1);
+            assertThat(takenBySecond).isZero();
+            assertThat(lookupsOfAll).hasValue(1);
+            assertThat(row().state()).isEqualTo(ActionState.UNKNOWN);
+            assertThat(row().lookupFailures()).as("one unreachable lookup, counted once").isEqualTo(1);
+        } finally {
+            finishLookup.countDown();
+            runs.shutdownNow();
+        }
+    }
+
+    @Test
+    void deadAttempt_beforeItsLookupWindow_isLookedUpByTheFirstRunAfterTheWindowOpens_notAfterTheHold() {
+        ReliableActions actions = actions(ActionPolicy.reconcilable(answering(new LookupResult.Found("refund r-1"))),
+                true);
+        crash(actions);
+        Instant windowOpens = row().startedAt().plus(MAX_EFFECT);
+        clock.advance(LEASE.plusMillis(1));
+
+        actions.reconciler().runOnce(); // UNKNOWN; the window opens 50 s later
+        ActionRecord deferred = row();
+        clock.advance(Duration.between(clock.instant(), windowOpens).minusMillis(1));
+        int takenBeforeTheWindow = actions.reconciler().runOnce();
+        clock.advance(Duration.ofMillis(2)); // the window is open; the hold of the first take has 70 s left
+        actions.reconciler().runOnce();
+
+        assertThat(deferred.state()).isEqualTo(ActionState.UNKNOWN);
+        assertThat(deferred.resolveAfter()).as("released to the end of the window").isEqualTo(windowOpens);
+        assertThat(takenBeforeTheWindow).isZero();
+        assertThat(lookups).hasValue(1);
+        assertThat(row().state()).isEqualTo(ActionState.SUCCEEDED);
+    }
+
+    @Test
+    void unknownFromTheRunner_takenBeforeItsLookupWindow_isLookedUpWhenTheWindowOpens() {
+        ReliableActions actions = actions(ActionPolicy.reconcilable(answering(new LookupResult.Found("refund r-1"))),
+                true);
+        fail(actions); // indeterminate: UNKNOWN, window not open
+
+        actions.reconciler().runOnce();
+        clock.advance(MAX_EFFECT.plusMillis(1)); // well within the 2-minute hold of that take
+        actions.reconciler().runOnce();
+
+        assertThat(lookups).hasValue(1);
+        assertThat(row().state()).isEqualTo(ActionState.SUCCEEDED);
+    }
+
+    @Test
+    void journalWithoutDeferToLookupWindow_keepsAnEarlyTakenRowForTheHold_asIn010() {
+        ReliableActions actions = actions(withoutDeferral(journal),
+                ActionPolicy.reconcilable(answering(new LookupResult.Found("refund r-1"))), true);
+        fail(actions);
+
+        actions.reconciler().runOnce();
+        clock.advance(MAX_EFFECT.plusMillis(1));
+        int takenDuringTheHold = actions.reconciler().runOnce();
+        clock.advance(Reconciler.DEFAULT_HOLD);
+        actions.reconciler().runOnce();
+
+        assertThat(takenDuringTheHold).isZero();
+        assertThat(lookups).hasValue(1);
+        assertThat(row().state()).isEqualTo(ActionState.SUCCEEDED);
+    }
+
     @Test
     void lookupNotFound_failsTheAttemptByLookup_soTheNextCallRetries() {
         ReliableActions actions = actions(ActionPolicy.reconcilable(answering(new LookupResult.NotFound())), true);
@@ -98,8 +213,7 @@ class ReconcilerTest {
         crash(actions);
         clock.advance(MAX_EFFECT.plusMillis(1)); // lease expired and window open
 
-        actions.reconciler().runOnce(); // EXECUTING -> UNKNOWN
-        actions.reconciler().runOnce(); // lookup
+        actions.reconciler().runOnce(); // EXECUTING -> UNKNOWN, and the lookup in the same run (ADR-0010)
 
         assertThat(row().state()).isEqualTo(ActionState.ESCALATED);
     }
@@ -195,8 +309,7 @@ class ReconcilerTest {
         crash(actions);
         clock.advance(LEASE.plusMillis(1));
 
-        actions.reconciler().runOnce(); // EXECUTING -> UNKNOWN
-        actions.reconciler().runOnce();
+        actions.reconciler().runOnce(); // EXECUTING -> UNKNOWN -> ESCALATED in one run (ADR-0010)
 
         assertThat(row().state()).isEqualTo(ActionState.ESCALATED);
     }
@@ -391,9 +504,29 @@ class ReconcilerTest {
     }
 
     private ReliableActions actions(JournaledPolicy<?> policy, boolean storeKeyText) {
+        return actions(journal, policy, storeKeyText);
+    }
+
+    private static ReliableActions actions(ActionJournal storage, JournaledPolicy<?> policy, boolean storeKeyText) {
         JournaledPolicy<?> complete = policy.key(BY_ORDER).maxEffectDuration(MAX_EFFECT);
-        return ReliableActions.builder(journal).tool("refund", complete).lease(LEASE).storeKeyText(storeKeyText)
+        return ReliableActions.builder(storage).tool("refund", complete).lease(LEASE).storeKeyText(storeKeyText)
                 .build();
+    }
+
+    /** The journal as a 0.1.0 implementation sees the contract: {@code deferToLookupWindow} is the default. */
+    private static ActionJournal withoutDeferral(ActionJournal delegate) {
+        InvocationHandler handler = (proxy, method, args) -> {
+            if (method.getName().equals("deferToLookupWindow")) {
+                return InvocationHandler.invokeDefault(proxy, method, args);
+            }
+            try {
+                return method.invoke(delegate, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        };
+        return (ActionJournal) Proxy.newProxyInstance(ActionJournal.class.getClassLoader(),
+                new Class<?>[] {ActionJournal.class}, handler);
     }
 
     private OutcomeLookup answering(LookupResult result) {

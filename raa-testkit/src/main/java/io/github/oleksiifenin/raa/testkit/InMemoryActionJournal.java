@@ -294,6 +294,29 @@ public final class InMemoryActionJournal implements ActionJournal {
     }
 
     @Override
+    public boolean deferToLookupWindow(KeyAttempt attempt) {
+        Objects.requireNonNull(attempt, "attempt");
+        Row row = lockLive(hash(attempt.keyHash()));
+        if (row == null) {
+            return false;
+        }
+        try {
+            Instant time = now();
+            ActionRecord current = row.record;
+            if (!attempt.isCurrentAttemptOf(current) || current.state() != ActionState.UNKNOWN) {
+                return false;
+            }
+            Instant windowOpens = current.startedAt().plus(current.maxEffectDuration());
+            Update update = new Update(current);
+            update.resolveAfter = windowOpens.isAfter(time) ? windowOpens : time;
+            publish(row, update.record());
+            return true;
+        } finally {
+            row.lock.unlock();
+        }
+    }
+
+    @Override
     public int renewLeases(String owner, Collection<KeyAttempt> inFlight, Duration lease) {
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(inFlight, "inFlight");

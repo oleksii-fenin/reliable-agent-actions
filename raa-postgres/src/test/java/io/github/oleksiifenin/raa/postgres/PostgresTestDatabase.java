@@ -105,6 +105,18 @@ final class PostgresTestDatabase {
         return List.of(container.getJdbcUrl(), container.getUsername(), container.getPassword());
     }
 
+    /**
+     * Returns what a child process needs to reach a database made by {@link #newDatabase()}: the JDBC URL, the user and
+     * the password.
+     *
+     * @param database a data source returned by {@link #newDatabase()}
+     * @return three values, in that order
+     */
+    List<String> connectionArguments(DataSource database) {
+        PGSimpleDataSource source = (PGSimpleDataSource) database;
+        return List.of(source.getUrl(), container.getUsername(), container.getPassword());
+    }
+
     void execute(String sql) {
         try (Connection connection = newDataSource().getConnection();
              Statement statement = connection.createStatement()) {

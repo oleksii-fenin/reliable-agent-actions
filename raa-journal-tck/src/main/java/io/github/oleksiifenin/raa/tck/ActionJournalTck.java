@@ -463,6 +463,67 @@ public abstract class ActionJournalTck {
         assertThat(read(live).state()).isEqualTo(ActionState.EXECUTING);
     }
 
+    // ---- deferToLookupWindow (ADR-0010)
+
+    @Test
+    void deferToLookupWindow_releasesAHeldUnknownRowToTheEndOfItsLookupWindow_andChangesNothingElse() {
+        byte[] key = newKey();
+        moveToUnknown(key); // max_effect_duration 1 minute
+        eventually(() -> takenNow(key, LONG_LEASE)); // reserved for 5 minutes
+        ActionRecord held = read(key);
+
+        assertThat(journal().deferToLookupWindow(at(key, 1))).isTrue();
+
+        ActionRecord row = read(key);
+        assertThat(row.resolveAfter()).isEqualTo(row.startedAt().plus(row.maxEffectDuration()))
+                .isBefore(held.resolveAfter());
+        assertThat(row.state()).isEqualTo(ActionState.UNKNOWN);
+        assertThat(row.updatedAt()).as("updated_at").isEqualTo(held.updatedAt());
+        assertThat(row.lastError()).isEqualTo(held.lastError());
+        assertThat(row.lookupFailures()).isEqualTo(held.lookupFailures());
+        assertThat(row.attempt()).isEqualTo(1);
+    }
+
+    @Test
+    void deferToLookupWindow_afterTheWindowOpened_releasesTheRowAtOnce() {
+        byte[] key = newKey();
+        Duration maxEffect = Duration.ofMillis(200);
+        journal().claim(new ClaimRequest(key, scope(), null, "refund", "AT_LEAST_ONCE", MATERIAL, ALL_ARGS, null, null,
+                OWNER, LONG_LEASE, maxEffect, Duration.ofMinutes(10)), table());
+        journal().recordFailure(at(key, 1), FailureKind.INDETERMINATE, "timeout");
+        eventually(() -> takenNow(key, LONG_LEASE));
+        Instant windowOpens = read(key).startedAt().plus(maxEffect);
+        eventually(() -> databaseNow(key).isAfter(windowOpens));
+
+        assertThat(journal().deferToLookupWindow(at(key, 1))).isTrue();
+
+        assertThat(read(key).resolveAfter()).isAfter(windowOpens);
+        eventually(() -> takenNow(key, LONG_LEASE)); // although the 5-minute hold of the first take has not ended
+    }
+
+    @Test
+    void deferToLookupWindow_isACompareAndSetOnTheAttemptAndTheUnknownState() {
+        byte[] executing = newKey();
+        byte[] failed = newKey();
+        byte[] unknown = newKey();
+        journal().claim(request(executing, null, LONG_LEASE), table());
+        moveTo(failed, ActionState.FAILED);
+        moveToUnknown(unknown);
+        ActionRecord failedBefore = read(failed);
+        ActionRecord unknownBefore = read(unknown);
+
+        assertThat(journal().deferToLookupWindow(at(executing, 1))).as("EXECUTING").isFalse();
+        assertThat(journal().deferToLookupWindow(at(failed, 1))).as("FAILED").isFalse();
+        assertThat(journal().deferToLookupWindow(at(unknown, 2))).as("other attempt").isFalse();
+        assertThat(journal().deferToLookupWindow(new KeyAttempt(unknown, Instant.EPOCH, 1)))
+                .as("other row of the key").isFalse();
+        assertThat(journal().deferToLookupWindow(absent())).as("no row").isFalse();
+
+        assertThat(read(executing).resolveAfter()).isNull();
+        assertThat(read(failed).resolveAfter()).isEqualTo(failedBefore.resolveAfter());
+        assertThat(read(unknown).resolveAfter()).isEqualTo(unknownBefore.resolveAfter());
+    }
+
     // ---- renewLeases
 
     @Test
