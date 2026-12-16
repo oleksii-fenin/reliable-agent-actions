@@ -813,8 +813,10 @@ server wrapper, strict mode, optional local-transaction mode (journal row and a 
   Eight hand-run mutations each fail at least one test: no same-run handling, no deferral, marking before the lookup,
   the PostgreSQL deferral a no-op, without the state check, to `now` instead of the window end, the in-memory deferral
   ignoring the window, and `ObservedJournal` not passing it on.
-* Not yet verified: Q7. The nightly job on the newest LangChain4j release was added on
-  2026-11-27 (Revision 25) and has not run on CI yet; locally its steps found 1.24.1 and the tests passed on it.
+* Verified on CI from 2026-11-28 to 2026-12-15: Q7. The nightly job "newest LangChain4j" (Revision 25) ran 18 times:
+  17 green, on 1.24.1 and, from its release, on 1.25.0 (run 49654874031, with the notice that 1.25.0 is newer than
+  the catalog's 1.24.1); one failed before the tests, when Maven Central answered `maven-metadata.xml` with HTTP 429
+  four times in 7 seconds (run 47004401356). The job now retries for up to 5 minutes, 30 seconds apart.
 * Verified on 2026-11-23 (after stage D), locally: lease and deadline decisions use database time, not the JVM clock
   (`DatabaseClockSkewTest`, `raa-postgres`; ADR-0008).
   * Harness: in a database of its own, `clock_timestamp()` is a function in the schema `raa_test_clock` that adds the

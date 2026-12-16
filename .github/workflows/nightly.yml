@@ -40,8 +40,9 @@ jobs:
       - name: Find the newest release
         run: |
           set -euo pipefail
-          # Releases only (x.y.z); the metadata also lists old alphas, betas and release candidates.
-          newest=$(curl -sSf --retry 3 https://repo1.maven.org/maven2/dev/langchain4j/langchain4j/maven-metadata.xml \
+          # Releases only (x.y.z); the metadata also lists old alphas, betas and release candidates. Maven Central
+          # answered 429 three times within seconds on 2026-12-03: retry for up to 5 minutes, 30 s apart.
+          newest=$(curl -sSf --retry 6 --retry-delay 30 --retry-max-time 300 https://repo1.maven.org/maven2/dev/langchain4j/langchain4j/maven-metadata.xml \
             | grep -o '<version>[0-9]*\.[0-9]*\.[0-9]*</version>' | sed 's/<[^>]*>//g' | sort -V | tail -1)
           [[ "$newest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "no release version found: '$newest'"; exit 1; }
           catalog=$(sed -n 's/^langchain4j-latest = "\(.*\)"$/\1/p' gradle/libs.versions.toml)
