@@ -1189,3 +1189,8 @@ the dead attempt), `DatabaseClockSkewTest` (no take inside the window; the relea
 `OpenTelemetryActionTelemetryTest` (one run counts the mark and the at-most-once escalation) and two `ReconcilerTest`
 cases that ran the reconciler twice. New: `RecoveryTimingTest` (every build scaled down, nightly job
 "recovery timing" with the defaults, `-PrecoveryTimingDefaults`).
+
+Revision 27 (2026-12-19, release 0.1.1): `langchain4j-latest` moves from 1.24.1 to 1.25.0 (the nightly job "newest
+LangChain4j" had run green on it since 2026-12-15); `./gradlew build --rerun-tasks` green on it, 800 tests. 0.1.1 is
+released from this commit: ADR-0009 (own `@Tool` scan), ADR-0010 (reconciler, `ActionJournal.deferToLookupWindow`),
+Q4 and Q7 verified.
